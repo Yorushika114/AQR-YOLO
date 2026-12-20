@@ -277,14 +277,7 @@ class Detect(nn.Module):
 
 
 class AdaptiveDefectDetect(Detect):
-    """YOLO11 Detect head with MCSR (MorphologyConditionedScaleRouter) pre-routing.
-
-    结构创新（网络侧，MCSR 载体）：对输入三尺度特征 P3/P4/P5 应用 MCSR —— 基于形态学描述子
-    （每尺度 mean/std + 水平/垂直梯度能量）路由跨尺度残差消息，再交给标准 Detect 解码。
-    MCSR 恒等初始化（residual_gain=0）→ 模块初始输出逐位等于输入；关闭 mcsr 时（router=None）
-    行为与纯 stock Detect 完全一致。消融隔离：mcsr = 使用 yolo11n-adaptive-defect.yaml
-    （结构级开关），sa_tal = loss 侧分配开关（与 yaml 正交）。
-    """
+    """YOLO11 Detect head with AMEM v2 pre-routing + optional P2/4 lossless detail injection."""
 
     def __init__(
         self,
@@ -295,26 +288,20 @@ class AdaptiveDefectDetect(Detect):
         end2end=False,
         ch: tuple = (),
     ):
-        """Initialize the adaptive defect detection head with an optional MCSR scale router.
-
-        Args:
-            nc (int): Number of classes.
-            mcsr (bool): Whether to build and apply the MCSR scale router.
-            mcsr_hidden_dim (int): Hidden width of the MCSR routing MLP.
-            reg_max (int): DFL channels.
-            end2end (bool): Whether to use end-to-end NMS-free detection.
-            ch (tuple): Input channels of the P3/P4/P5 feature maps.
-        """
-        super().__init__(nc, reg_max, end2end, ch)
+        detect_ch = tuple(ch[:3]) if len(ch) >= 3 else tuple(ch)
+        p2_ch = int(ch[3]) if len(ch) == 4 else 0
+        super().__init__(nc, reg_max, end2end, detect_ch)
         self.mcsr_hidden_dim = mcsr_hidden_dim
-        self.router = MorphologyConditionedScaleRouter(ch, mcsr_hidden_dim) if mcsr else None
+        self.has_p2 = p2_ch > 0
+        self.router = MorphologyConditionedScaleRouter(detect_ch, mcsr_hidden_dim, p2_channels=p2_ch) if mcsr else None
 
     def forward(self, x: list[torch.Tensor]):
-        """Route cross-scale features through MCSR (identity at init), then the stock Detect head."""
+        """Route P3/P4/P5 (+ optional P2 detail) through AMEM v2, then stock Detect head."""
+        p2 = x[3] if len(x) == 4 else None
+        feats = list(x[:3])
         if self.router is not None:
-            x = self.router(x)
-        return super().forward(x)
-
+            feats = self.router(feats, p2=p2)
+        return super().forward(feats)
 
 class Segment(Detect):
     """YOLO Segment head for segmentation models.

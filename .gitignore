@@ -212,3 +212,11 @@ results.csv
 *.cache
 .env
 .env.*
+logs/
+tmp/
+_archive/
+notes/
+experiments/
+.pytest_tmp*/
+.doc_mcsr_satal/
+.ppt_mcsr_satal/

@@ -188,40 +188,30 @@ class TaskAlignedAssigner(nn.Module):
         return mask_pos, align_metric, overlaps
 
     def _widen_small_candidates(self, anc_points, gt_bboxes):
-        """SA-TAL: candidate-anchor disc for small GT boxes.
+        """QC-TAL v2: anisotropic narrow-axis candidate expansion for starved small/slender boxes.
 
-        Returns a (b, n_obj, na) bool mask selecting anchors within ``sa_radius * diag`` of each GT
-        center, gated to boxes whose diagonal is below ``sa_size`` px. Large boxes -> all False,
-        so their candidate mask is unchanged.
+        Expands only axes narrower than ``0.5 * sa_size`` px (20 px at imgsz=640) by a bounded
+        margin ``0.25 * (0.5 * sa_size - side)`` (<= 5 px), avoiding background contamination on wide axes.
         """
-        w = gt_bboxes[..., 2] - gt_bboxes[..., 0]
-        h = gt_bboxes[..., 3] - gt_bboxes[..., 1]
-        diag = torch.sqrt(w * w + h * h) + self.eps  # (b, n_obj)
-        small = torch.clamp(1.0 - diag / self.sa_size, 0.0, 1.0)  # 1=tiny, 0=large
-        gx = (gt_bboxes[..., 0] + gt_bboxes[..., 2]) * 0.5
-        gy = (gt_bboxes[..., 1] + gt_bboxes[..., 3]) * 0.5
-        ax = anc_points[None, None, :, 0]  # (1, 1, na)
+        x1, y1, x2, y2 = gt_bboxes.unbind(-1)
+        w = x2 - x1
+        h = y2 - y1
+        starve = 0.5 * self.sa_size
+        pad_x = (starve - w).clamp(min=0.0) * 0.25
+        pad_y = (starve - h).clamp(min=0.0) * 0.25
+        has_pad = (pad_x > 0) | (pad_y > 0)
+        ax = anc_points[None, None, :, 0]
         ay = anc_points[None, None, :, 1]
-        d_norm = torch.sqrt((ax - gx[..., None]) ** 2 + (ay - gy[..., None]) ** 2) / diag[..., None]
-        radius_mask = d_norm < self.sa_radius
-        return radius_mask & (small[..., None] > 0.25)
+        in_expanded = (
+            (ax > (x1 - pad_x)[..., None])
+            & (ax < (x2 + pad_x)[..., None])
+            & (ay > (y1 - pad_y)[..., None])
+            & (ay < (y2 + pad_y)[..., None])
+        )
+        return in_expanded & has_pad[..., None]
 
     def get_box_metrics(self, pd_scores, pd_bboxes, gt_labels, gt_bboxes, mask_gt, anc_points=None):
-        """Compute alignment metric given predicted and ground truth bounding boxes.
-
-        Args:
-            pd_scores (torch.Tensor): Predicted classification scores with shape (bs, num_total_anchors, num_classes).
-            pd_bboxes (torch.Tensor): Predicted bounding boxes with shape (bs, num_total_anchors, 4).
-            gt_labels (torch.Tensor): Ground truth labels with shape (bs, n_max_boxes, 1).
-            gt_bboxes (torch.Tensor): Ground truth boxes with shape (bs, n_max_boxes, 4).
-            mask_gt (torch.Tensor): Mask for valid ground truth boxes with shape (bs, n_max_boxes, h*w).
-            anc_points (torch.Tensor, optional): Anchor points with shape (num_total_anchors, 2); required
-                when ``size_aware`` blends the scale-invariant center-quality term.
-
-        Returns:
-            align_metric (torch.Tensor): Alignment metric combining classification and localization.
-            overlaps (torch.Tensor): IoU overlaps between predicted and ground truth boxes.
-        """
+        """Compute alignment metric with decoupled QC-TAL v2 anisotropic quality compensation."""
         na = pd_bboxes.shape[-2]
         mask_gt = mask_gt.bool()  # b, max_num_obj, h*w
         overlaps = torch.zeros([self.bs, self.n_max_boxes, na], dtype=pd_bboxes.dtype, device=pd_bboxes.device)
@@ -230,42 +220,52 @@ class TaskAlignedAssigner(nn.Module):
         ind = torch.zeros([2, self.bs, self.n_max_boxes], dtype=torch.long)  # 2, b, max_num_obj
         ind[0] = torch.arange(end=self.bs).view(-1, 1).expand(-1, self.n_max_boxes)  # b, max_num_obj
         ind[1] = gt_labels.squeeze(-1)  # b, max_num_obj
-        # Get the scores of each grid for each gt cls
         bbox_scores[mask_gt] = pd_scores[ind[0], :, ind[1]][mask_gt]  # b, max_num_obj, h*w
 
-        # (b, max_num_obj, 1, 4), (b, 1, h*w, 4)
         pd_boxes = pd_bboxes.unsqueeze(1).expand(-1, self.n_max_boxes, -1, -1)[mask_gt]
         gt_boxes = gt_bboxes.unsqueeze(2).expand(-1, -1, na, -1)[mask_gt]
         overlaps[mask_gt] = self.iou_calculation(gt_boxes, pd_boxes)
 
-        if self.size_aware and anc_points is not None:
-            # SA-TAL: for GT boxes below `sa_size` px, TAL starves them two ways: (1) align_metric=cls^a*IoU^b
-            # collapses because a tiny box can never overlap a square anchor much (IoU cap ~0.1 -> 0.1^6~1e-6);
-            # (2) pos_overlaps caps the soft target at the best anchor's IoU, so their cls target is ~0.1 ->
-            # near-zero gradient -> they never learn to fire (measured small-crack recall ceiling 0.63 vs 0.99
-            # for large boxes). Blend in a scale-invariant center-distance quality exp(-(d/diag)^2): large boxes
-            # keep stock IoU via a smooth geometric mix, tiny boxes get a size-free localization term -> real
-            # soft targets -> cls learns to fire. Inert at size_aware=False (byte-identical to stock).
-            w = gt_bboxes[..., 2] - gt_bboxes[..., 0]
-            h = gt_bboxes[..., 3] - gt_bboxes[..., 1]
-            diag = torch.sqrt(w * w + h * h) + self.eps  # (b, n_obj)
-            gx = (gt_bboxes[..., 0] + gt_bboxes[..., 2]) * 0.5
-            gy = (gt_bboxes[..., 1] + gt_bboxes[..., 3]) * 0.5
-            ax = anc_points[None, None, :, 0]
-            ay = anc_points[None, None, :, 1]
-            small = torch.clamp(1.0 - diag / self.sa_size, 0.0, 1.0)  # 1=tiny, 0=large
-            d_norm = torch.sqrt((ax - gx[..., None]) ** 2 + (ay - gy[..., None]) ** 2) / diag[..., None]
-            center_q = torch.exp(-d_norm * d_norm)  # scale-invariant quality in (0, 1]
-            s = small[..., None]
-            blended = (overlaps + self.eps).pow(1.0 - s) * (center_q + self.eps).pow(s)
-            # torch.where keeps boxes at/above sa_size exactly on stock IoU (bit-identical), so the
-            # large-object behavior is untouched; only the gated sub-population gets the quality blend.
-            overlaps = torch.where(s > 0, blended, overlaps)
-            align_metric = bbox_scores.pow(self.alpha) * overlaps.pow(self.beta)
+        if self.size_aware:
+            # Gate by anisotropic effective short side s_eff = min(w,h)/sqrt(ar) so both tiny
+            # pinholes AND elongated slender cracks trigger reliably.
+            w = (gt_bboxes[..., 2] - gt_bboxes[..., 0]).clamp(min=self.eps)
+            h = (gt_bboxes[..., 3] - gt_bboxes[..., 1]).clamp(min=self.eps)
+            s_min = torch.minimum(w, h)
+            s_max = torch.maximum(w, h)
+            s_eff = s_min / torch.sqrt(s_max / s_min)
+            small = torch.clamp(1.0 - s_eff / self.sa_size, 0.0, 1.0)
+            lam = 0.55 * small  # (b, n_obj)
+
+            q_box = torch.zeros_like(overlaps)
+            if gt_boxes.numel() > 0:
+                gx = 0.5 * (gt_boxes[:, 0] + gt_boxes[:, 2])
+                gy = 0.5 * (gt_boxes[:, 1] + gt_boxes[:, 3])
+                gw = (gt_boxes[:, 2] - gt_boxes[:, 0]).clamp(min=self.eps)
+                gh = (gt_boxes[:, 3] - gt_boxes[:, 1]).clamp(min=self.eps)
+                px = 0.5 * (pd_boxes[:, 0] + pd_boxes[:, 2])
+                py = 0.5 * (pd_boxes[:, 1] + pd_boxes[:, 3])
+                pw = (pd_boxes[:, 2] - pd_boxes[:, 0]).clamp(min=self.eps)
+                ph = (pd_boxes[:, 3] - pd_boxes[:, 1]).clamp(min=self.eps)
+                tau2 = 16.0
+                d2 = (
+                    ((px - gx).pow(2) + 0.25 * (pw - gw).pow(2)) / (gw * gw + tau2)
+                    + ((py - gy).pow(2) + 0.25 * (ph - gh).pow(2)) / (gh * gh + tau2)
+                )
+                q_box[mask_gt] = torch.exp(-torch.sqrt(d2 + self.eps)).to(overlaps.dtype)
+
+            l = lam[..., None]
+            geom_q = (overlaps + 0.02 * l * q_box + self.eps).pow(1.0 - l) * (q_box + self.eps).pow(l)
+            loc_q = torch.where(l > 0, geom_q, overlaps)
+            align_metric = bbox_scores.pow(self.alpha) * loc_q.pow(self.beta)
+
+            # Decoupled classification calibration: keep true CIoU overlaps for target_scores;
+            # only provide a minimal 0.08 zero-IoU escape floor for truly tiny-axis boxes (< 20 px).
+            tiny_floor = (0.08 * small * (s_min < 0.5 * self.sa_size).to(small.dtype))[..., None] * q_box
+            overlaps = torch.where(tiny_floor > 0, torch.maximum(overlaps, tiny_floor), overlaps)
         else:
             align_metric = bbox_scores.pow(self.alpha) * overlaps.pow(self.beta)
         return align_metric, overlaps
-
     def iou_calculation(self, gt_bboxes, pd_bboxes):
         """Calculate IoU for horizontal bounding boxes.
 
